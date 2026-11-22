@@ -137,6 +137,7 @@ typedef struct {
     bool font_loaded_mac;
     cui_font font_default[3];
     cui_font font_mac[3];
+    cui_font font_script;
     /* CUI has no font unload, so keep the last few families instead of
      * loading a new file every time the preview changes. */
     struct {
@@ -573,6 +574,8 @@ static void apply_typography(App *a, cui_ctx *ui) {
         a->font_default[0] = cui_font_get_role(ui, CUI_FONT_BODY);
         a->font_default[1] = cui_font_get_role(ui, CUI_FONT_MEDIUM);
         a->font_default[2] = cui_font_get_role(ui, CUI_FONT_DISPLAY);
+        /* No bundled font covers Arabic script; use the system's Persian font. */
+        a->font_script = load_font_query(ui, ":lang=fa", false);
         a->font_loaded[0] = 0;
         a->fonts_ready = true;
     }
@@ -648,6 +651,9 @@ static void apply_typography(App *a, cui_ctx *ui) {
         for (int r = 0; r < 3; r++) cui_font_set_role(ui, (cui_font)r, fonts[r]);
     }
 done:
+    if (a->font_script >= 0)
+        for (int r = 0; r < 4; r++)
+            cui_font_add_fallback(ui, (cui_font)r, a->font_script);
     snprintf(a->font_loaded, sizeof a->font_loaded, "%s", c->font);
     a->font_loaded_mac = mac;
 }
@@ -5408,6 +5414,7 @@ int ui_run(const char *initial_links) {
     a->edit = cfg;
     a->clip_toast = -1;
     a->sidebar_open = true;
+    a->font_script = -1;
     a->sel_anchor = -1;
     a->add_conn = cfg.max_concurrent;
     snprintf(a->add_dir, sizeof a->add_dir, "%s", cfg.download_dir);

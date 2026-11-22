@@ -434,8 +434,11 @@ Greed reads `~/.config/greed/config.json`, or `$XDG_CONFIG_HOME/greed/config.jso
 ```
 
 `font` is a preset (`default`, `sans`, `serif`, `mono`) or any font family installed on the
-device. `logo_app_font` draws the title bar wordmark in the application font instead of the Greed
-logo. `sidebar_width` is in pixels from 140 to 420, where 0 uses the theme default (198, or 220
+device. Arabic-script text falls back to the system's Persian font (`fc-match ':lang=fa'`), so
+Persian and Arabic names render even when the selected font has no such glyphs. Lists and labels
+render it joined and right to left; a focused text field keeps logical order so the caret stays
+accurate. `logo_app_font` draws the title bar wordmark in the application font instead of the
+Greed logo. `sidebar_width` is in pixels from 140 to 420, where 0 uses the theme default (198, or 220
 with macOS chrome). `text_scale` ranges from 0.85 to 1.3 and `spacing` from 0.9 to 1.12. The same
 values can be changed in Settings > Appearance, where the font list is searchable and the sidebar
 width also has a slider.

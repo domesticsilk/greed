@@ -59691,9 +59691,12 @@ cui_font cui_font_get_role(cui_ctx *ui, cui_font role) {
 }
 
 void cui_font_add_fallback(cui_ctx *ui, cui_font font, cui_font fallback) {
-    cui_font_data *fd = cui__fd(ui, cui__resolve_font(ui, font));
+    int fi = cui__resolve_font(ui, font);
+    cui_font_data *fd = cui__fd(ui, fi);
     int fb = cui__resolve_font(ui, fallback);
-    if (!fd || fd->fallback_count >= 4 || fb < 0) return;
+    if (!fd || fd->fallback_count >= 4 || fb < 0 || fb == fi) return;
+    for (int i = 0; i < fd->fallback_count; i++)
+        if (fd->fallbacks[i] == fb) return;
 #ifdef CUI_TEXT_SHAPING
     cui__shape_cache_clear(ui);
 #endif

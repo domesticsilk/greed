@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- Persian and other Arabic-script names render instead of blank glyphs. CUI text shaping is
+  enabled, and the system's Persian font from `fc-match :lang=fa` is loaded as a fallback for
+  the body, medium, display and mono roles.
+
 ## 0.2.0 - 2026-11-21
 
 ### Interface
