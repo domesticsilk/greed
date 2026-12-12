@@ -1,12 +1,28 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-12
 
 ### Fixes
 
+- Completed and failed downloads stay in the list after aria2 or the machine restarts.
+  Greed keeps a snapshot of each finished row in `history.json`; rows aria2 still reports
+  win over the saved copy, and removing a row deletes its snapshot.
+- A source install starts the system `aria2c` from `PATH`. Previously only the bundled
+  AppImage binary or a sibling `aria2c` was found, so `greed list` and `greed add` failed
+  once the GUI was not already running aria2.
+- Clicking the tray icon reopens Greed when it was started from the AppImage. The tray now
+  reruns the AppImage instead of the mount path, which disappears when the GUI exits.
 - Persian and other Arabic-script names render instead of blank glyphs. CUI text shaping is
   enabled, and the system's Persian font from `fc-match :lang=fa` is loaded as a fallback for
   the body, medium, display and mono roles.
+- Japanese, Chinese and Korean names render too. The system's CJK face from
+  `fc-match :lang=ja` is a second fallback, so the downloaded title is readable in the row
+  and the details pane.
+- Video links that only offer HLS/DASH playlists now download. aria2 cannot read manifests,
+  so when no single-file stream exists yt-dlp downloads the link itself and Greed shows it as a
+  regular row with live size and speed. Live streams have no total, so the size column shows
+  the bytes downloaded so far and the progress column shows a dash. Removing an active row
+  stops yt-dlp and deletes the partial files.
 
 ## 0.2.0 - 2026-11-21
 

@@ -138,6 +138,7 @@ typedef struct {
     cui_font font_default[3];
     cui_font font_mac[3];
     cui_font font_script;
+    cui_font font_cjk;
     /* CUI has no font unload, so keep the last few families instead of
      * loading a new file every time the preview changes. */
     struct {
@@ -576,6 +577,8 @@ static void apply_typography(App *a, cui_ctx *ui) {
         a->font_default[2] = cui_font_get_role(ui, CUI_FONT_DISPLAY);
         /* No bundled font covers Arabic script; use the system's Persian font. */
         a->font_script = load_font_query(ui, ":lang=fa", false);
+        /* CJK needs a separate face; the Latin defaults have no kanji. */
+        a->font_cjk = load_font_query(ui, ":lang=ja:charset=3042", false);
         a->font_loaded[0] = 0;
         a->fonts_ready = true;
     }
@@ -654,6 +657,9 @@ done:
     if (a->font_script >= 0)
         for (int r = 0; r < 4; r++)
             cui_font_add_fallback(ui, (cui_font)r, a->font_script);
+    if (a->font_cjk >= 0)
+        for (int r = 0; r < 4; r++)
+            cui_font_add_fallback(ui, (cui_font)r, a->font_cjk);
     snprintf(a->font_loaded, sizeof a->font_loaded, "%s", c->font);
     a->font_loaded_mac = mac;
 }
@@ -766,7 +772,9 @@ static void selection_prune(App *a) {
 static bool selection_can_pause(App *a) {
     for (int i = 0; i < a->sel_count; i++) {
         Download *d = find_item(a, a->sel[i]);
-        if (d && (!strcmp(d->status, "active") || !strcmp(d->status, "waiting"))) return true;
+        if (d && !d->external &&
+            (!strcmp(d->status, "active") || !strcmp(d->status, "waiting")))
+            return true;
     }
     return false;
 }
@@ -885,11 +893,6 @@ static void notify_send(const char *name) {
     if (pid > 0) waitpid(pid, NULL, 0);
 }
 
-static void download_key(const Download *d, char *out, size_t cap) {
-    if (d->info_hash[0]) snprintf(out, cap, "t:%s", d->info_hash);
-    else snprintf(out, cap, "p:%s/%s", d->dir, d->name);
-}
-
 static void remember_statuses(App *a, const Download *items, int n, bool notify) {
     Known *next = n ? calloc((size_t)n, sizeof *next) : NULL;
     for (int i = 0; i < n; i++) {
@@ -954,17 +957,37 @@ static void poll_engine(App *a) {
     }
     a->connected = true;
     ytdlp_track(fresh, n, a->rpc.port);
+    int ext_n = ytdlp_ext_count();
+    if (ext_n > 0) {
+        Download *grown = realloc(fresh, (size_t)(n + ext_n) * sizeof *fresh);
+        if (grown) {
+            fresh = grown;
+            cap = n + ext_n;
+            n += ytdlp_ext_rows(fresh + n, ext_n);
+        }
+    }
     int keep = 0;
     for (int i = 0; i < n; i++) {
         if (ytdlp_is_audio_part(fresh[i].gid)) continue;
         char key[HISTORY_KEY_MAX];
-        download_key(&fresh[i], key, sizeof key);
+        history_key(&fresh[i], key, sizeof key);
         fresh[i].added = history_added(key, (long long)time(NULL));
+        history_store(key, &fresh[i]);
         if (keep != i) fresh[keep] = fresh[i];
         keep++;
     }
     n = keep;
     remember_statuses(a, fresh, n, a->known_count > 0);
+    /* aria2 forgets finished rows when it restarts, so put them back. */
+    int extra = history_finished(fresh, n, NULL, 0);
+    if (extra > 0) {
+        Download *grown = realloc(fresh, (size_t)(n + extra) * sizeof *fresh);
+        if (grown) {
+            fresh = grown;
+            cap = n + extra;
+            n += history_finished(fresh, n, fresh + n, extra);
+        }
+    }
     free(a->items);
     a->items = fresh;
     a->count = n;
@@ -1260,6 +1283,10 @@ static bool pause_gid(App *a, const char *gid, bool pause) {
 }
 
 static void toggle_download(App *a, Download *d) {
+    if (d->external) {
+        set_status(a, "yt-dlp downloads cannot be paused");
+        return;
+    }
     bool paused = !strcmp(d->status, "paused");
     char audio[32] = {0};
     bool pair = ytdlp_audio_gid(d->gid, audio, sizeof audio);
@@ -1282,6 +1309,10 @@ static void toggle_selected(App *a) {
 
 /* aria2 has no retry RPC: drop the failed result and add the source again. */
 static void retry_download(App *a, Download *d) {
+    if (d->external) {
+        set_status(a, "Add the video page again to retry");
+        return;
+    }
     if (ytdlp_is_video(d->gid)) {
         set_status(a, "Add the video page again to retry");
         return;
@@ -1296,14 +1327,16 @@ static void retry_download(App *a, Download *d) {
     snprintf(dir, sizeof dir, "%s", d->dir);
     bool torrent = d->is_torrent;
 
-    struct json_object *params = json_object_new_array();
-    json_object_array_add(params, json_object_new_string(d->gid));
-    struct json_object *v = rpc_call(&a->rpc, "aria2.removeDownloadResult", params);
-    if (!v) {
-        set_status(a, "Error: %s", a->rpc.error);
-        return;
+    if (!d->restored) {
+        struct json_object *params = json_object_new_array();
+        json_object_array_add(params, json_object_new_string(d->gid));
+        struct json_object *v = rpc_call(&a->rpc, "aria2.removeDownloadResult", params);
+        if (!v) {
+            set_status(a, "Error: %s", a->rpc.error);
+            return;
+        }
+        json_object_put(v);
     }
-    json_object_put(v);
     add_links(a, url, dir, torrent ? NULL : name, a->cfg.max_concurrent);
     set_status(a, "Retrying %s", name);
 }
@@ -1320,27 +1353,41 @@ static void remove_any_gid(App *a, const char *gid) {
 }
 
 static void remove_download(App *a, Download *d) {
-    char audio[32] = {0};
-    bool pair = ytdlp_forget(d->gid, audio, sizeof audio);
-    struct json_object *params = json_object_new_array();
-    json_object_array_add(params, json_object_new_string(d->gid));
-    struct json_object *v = rpc_call(&a->rpc, download_is_finished(d) ? "aria2.removeDownloadResult"
-                                                                     : "aria2.forceRemove",
-                                     params);
-    if (!v) {
-        set_status(a, "Error: %s", a->rpc.error);
+    if (d->external) {
+        ytdlp_ext_cancel(d->gid);
+        char key[HISTORY_KEY_MAX];
+        history_key(d, key, sizeof key);
+        history_forget(key);
+        history_flush();
+        set_status(a, "Removed");
+        selection_remove(a, d->gid);
+        a->last_poll = 0;
         return;
     }
-    json_object_put(v);
-    if (!download_is_finished(d)) {
-        struct json_object *purge = json_object_new_array();
-        json_object_array_add(purge, json_object_new_string(d->gid));
-        struct json_object *r = rpc_call(&a->rpc, "aria2.removeDownloadResult", purge);
-        if (r) json_object_put(r);
+    char audio[32] = {0};
+    bool pair = ytdlp_forget(d->gid, audio, sizeof audio);
+    if (!d->restored) {
+        struct json_object *params = json_object_new_array();
+        json_object_array_add(params, json_object_new_string(d->gid));
+        struct json_object *v =
+            rpc_call(&a->rpc, download_is_finished(d) ? "aria2.removeDownloadResult"
+                                                      : "aria2.forceRemove",
+                     params);
+        if (!v) {
+            set_status(a, "Error: %s", a->rpc.error);
+            return;
+        }
+        json_object_put(v);
+        if (!download_is_finished(d)) {
+            struct json_object *purge = json_object_new_array();
+            json_object_array_add(purge, json_object_new_string(d->gid));
+            struct json_object *r = rpc_call(&a->rpc, "aria2.removeDownloadResult", purge);
+            if (r) json_object_put(r);
+        }
+        if (pair) remove_any_gid(a, audio);
     }
-    if (pair) remove_any_gid(a, audio);
     char key[HISTORY_KEY_MAX];
-    download_key(d, key, sizeof key);
+    history_key(d, key, sizeof key);
     history_forget(key);
     history_flush();
     set_status(a, "Removed");
@@ -1816,9 +1863,20 @@ static void details(App *a, cui_ctx *ui) {
             char a1[32], a2[32];
             fmt_bytes(a1, sizeof a1, d->completed);
             fmt_bytes(a2, sizeof a2, d->total);
+            if (d->external && d->total && strcmp(d->status, "complete")) {
+                char est[32];
+                snprintf(est, sizeof est, "~%s", a2);
+                snprintf(a2, sizeof a2, "%s", est);
+            }
             char pct[32], amount[80];
-            snprintf(pct, sizeof pct, "%.1f%%", p * 100.0);
-            snprintf(amount, sizeof amount, "%s / %s", a1, a2);
+            /* A live HLS stream has no byte total; show the running amount. */
+            if (d->external && !d->total && !strcmp(d->status, "active")) {
+                snprintf(pct, sizeof pct, "\xe2\x80\x94");
+                snprintf(amount, sizeof amount, "%s downloaded", a1);
+            } else {
+                snprintf(pct, sizeof pct, "%.1f%%", p * 100.0);
+                snprintf(amount, sizeof amount, "%s / %s", a1, a2);
+            }
             cui_row(ui, .width = CUI_FILL) {
                 cui_text(ui, pct, .size = 12, .tabular = true);
                 cui_spacer(ui);
@@ -1883,7 +1941,8 @@ static void details(App *a, cui_ctx *ui) {
                           .icon = CUI_ICON_CIRCLE_ALERT);
             bool failed = !strcmp(d->status, "error");
             bool paused = !strcmp(d->status, "paused");
-            bool running = !strcmp(d->status, "active") || !strcmp(d->status, "waiting");
+            bool running = !d->external &&
+                           (!strcmp(d->status, "active") || !strcmp(d->status, "waiting"));
             if ((failed || paused || running) &&
                 cui_button(ui, failed ? "Retry" : paused ? "Resume" : "Pause",
                            .icon = failed || paused ? CUI_ICON_PLAY : CUI_ICON_PAUSE,
@@ -2301,7 +2360,14 @@ static void download_table(App *a, cui_ctx *ui) {
                     break;
                 case GREED_COL_SIZE: {
                     char size[32];
-                    if (d->total) fmt_bytes(size, sizeof size, d->total);
+                    if (d->total) {
+                        fmt_bytes(size, sizeof size, d->total);
+                        if (d->external && strcmp(d->status, "complete")) {
+                            char est[24];
+                            snprintf(est, sizeof est, "~%s", size);
+                            snprintf(size, sizeof size, "%s", est);
+                        }
+                    } else if (d->completed) fmt_bytes(size, sizeof size, d->completed);
                     else snprintf(size, sizeof size, "n/a");
                     cui_text(ui, size, .size = 12, .color = CUI_COLOR_TEXT_SECONDARY,
                              .align = CUI_TEXT_RIGHT, .width = CUI_FILL, .tabular = true);
@@ -2310,7 +2376,10 @@ static void download_table(App *a, cui_ctx *ui) {
                 case GREED_COL_PROGRESS: {
                     double p = download_progress(d);
                     char pct[16];
-                    snprintf(pct, sizeof pct, "%.0f%%", p * 100.0);
+                    if (d->external && !d->total && !strcmp(d->status, "active"))
+                        snprintf(pct, sizeof pct, "\xe2\x80\x94");
+                    else
+                        snprintf(pct, sizeof pct, "%.0f%%", p * 100.0);
                     cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
                         cui_progress(ui, (float)p, .height = 6, .width = CUI_FILL,
                                      .tone = status_tone(d));
@@ -2866,7 +2935,8 @@ static void add_dialog(App *a, cui_ctx *ui) {
                         }
                     }
                 } else {
-                    cui_muted(ui, "yt-dlp resolves the page and hands the direct link to aria2.");
+                    cui_muted(ui, "yt-dlp resolves the page: plain files go to aria2, "
+                                  "HLS/DASH streams download with yt-dlp itself.");
                 }
             } else {
                 cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
@@ -5415,6 +5485,7 @@ int ui_run(const char *initial_links) {
     a->clip_toast = -1;
     a->sidebar_open = true;
     a->font_script = -1;
+    a->font_cjk = -1;
     a->sel_anchor = -1;
     a->add_conn = cfg.max_concurrent;
     snprintf(a->add_dir, sizeof a->add_dir, "%s", cfg.download_dir);

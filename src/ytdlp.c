@@ -36,6 +36,8 @@ typedef struct {
     char audio_headers[12][512];
     int audio_header_count;
     char note[256];
+    bool external;             /* yt-dlp must download it: aria2 cannot read manifests */
+    char page[2048];
 } Resolved;
 
 typedef enum {
@@ -71,6 +73,31 @@ typedef struct {
 static Job jobs[JOBS_MAX];
 static pthread_mutex_t jobs_lock = PTHREAD_MUTEX_INITIALIZER;
 static int job_seq;
+
+/* HLS/DASH links: yt-dlp owns the download, since aria2 would save the
+ * playlist text instead of the media. The row lives here, not in aria2. */
+typedef struct {
+    bool used;
+    int id;
+    char gid[32];
+    char dir[1024];
+    char page[2048];
+    char base[180];
+    char name[512];
+    char ext[8];
+    pid_t pid;
+    int log_fd;
+    char log[4096];
+    char status[24];
+    char error[512];
+    unsigned long long completed, total, speed;
+    unsigned long long last_size;
+    time_t last_sample;
+    time_t started;
+} Ext;
+
+#define EXT_MAX 8
+static Ext exts[EXT_MAX];
 
 static const char *jstr(struct json_object *v, const char *key) {
     struct json_object *o = NULL;
@@ -336,14 +363,24 @@ static bool resolve(const char *url, YtdlpQuality quality, const RequestOptions 
         a = json_object_array_get_idx(formats, ai);
     } else if (combined >= 0) {
         c = json_object_array_get_idx(formats, combined);
-    } else {
+    } else if (pair) {
         json_object_put(root);
-        if (pair)
-            snprintf(err, cap, "This video needs ffmpeg to merge its video and audio. "
-                               "Install ffmpeg from the Marketplace.");
-        else
-            snprintf(err, cap, "This link has no single-file stream. Try another video.");
+        snprintf(err, cap, "This video needs ffmpeg to merge its video and audio. "
+                           "Install ffmpeg from the Marketplace.");
         return false;
+    } else {
+        /* No stream aria2 can fetch as one file: HLS/DASH manifests are
+         * playlists, so let yt-dlp download this link itself. */
+        memset(out, 0, sizeof *out);
+        snprintf(out->title, sizeof out->title, "%s", title ? title : "video");
+        safe_base(out->title, out->base, sizeof out->base);
+        snprintf(out->ext, sizeof out->ext, "mp4");
+        snprintf(out->page, sizeof out->page, "%s", url);
+        snprintf(out->note, sizeof out->note,
+                 "Downloading this stream with yt-dlp; aria2 cannot read HLS/DASH playlists.");
+        out->external = true;
+        json_object_put(root);
+        return true;
     }
 
     const char *url_out = v ? jstr(v, "url") : c ? jstr(c, "url") : root_url;
@@ -676,6 +713,349 @@ static bool start_merge(Job *j) {
     return true;
 }
 
+static bool on_path(const char *name) {
+    const char *path = getenv("PATH");
+    if (!path) return false;
+    for (const char *p = path; *p;) {
+        const char *colon = strchr(p, ':');
+        size_t n = colon ? (size_t)(colon - p) : strlen(p);
+        if (n) {
+            char full[PATH_MAX];
+            snprintf(full, sizeof full, "%.*s/%s", (int)n, p, name);
+            if (access(full, X_OK) == 0) return true;
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return false;
+}
+
+/* Bytes written so far; .part files included, so a live download has a size. */
+static unsigned long long ext_size(const char *dir, const char *base) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    size_t n = strlen(base);
+    unsigned long long sum = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, base, n) != 0 || ent->d_name[n] != '.') continue;
+        if (strstr(ent->d_name + n, ".greed-")) continue;
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/%s", dir, ent->d_name);
+        struct stat sb;
+        if (stat(path, &sb) == 0 && S_ISREG(sb.st_mode)) sum += (unsigned long long)sb.st_size;
+    }
+    closedir(d);
+    return sum;
+}
+
+static bool ext_final_file(const char *dir, const char *base, char *out, size_t cap,
+                           char *ext, size_t extcap) {
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    size_t n = strlen(base);
+    char best[PATH_MAX] = {0};
+    time_t best_time = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        if (strncmp(name, base, n) != 0 || name[n] != '.') continue;
+        const char *suffix = name + n + 1;
+        if (!suffix[0] || strstr(suffix, ".part") || strstr(suffix, ".greed-") ||
+            strstr(suffix, ".ytdl") || strstr(suffix, ".temp"))
+            continue;
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/%s", dir, name);
+        struct stat sb;
+        if (stat(path, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size == 0) continue;
+        if (!best[0] || sb.st_mtime >= best_time) {
+            best_time = sb.st_mtime;
+            snprintf(best, sizeof best, "%s", path);
+        }
+    }
+    closedir(d);
+    if (!best[0]) return false;
+    char *slash = strrchr(best, '/');
+    const char *name = slash ? slash + 1 : best;
+    const char *dot = strrchr(name, '.');
+    snprintf(out, cap, "%s", best);
+    if (dot && dot[1] && !strchr(dot + 1, '.')) snprintf(ext, extcap, "%s", dot + 1);
+    return true;
+}
+
+static void ext_read_log(Ext *e) {
+    if (e->log_fd < 0) return;
+    struct stat sb;
+    if (fstat(e->log_fd, &sb) != 0 || sb.st_size <= 0) return;
+    off_t start = sb.st_size > (off_t)sizeof e->log - 1 ? sb.st_size - (off_t)sizeof e->log + 1 : 0;
+    ssize_t got = pread(e->log_fd, e->log, sizeof e->log - 1, start);
+    if (got > 0) e->log[got] = 0;
+}
+
+/* yt-dlp's --newline progress carries the percent; the last one wins. */
+static double ext_percent(const char *log) {
+    double pct = 0;
+    for (const char *p = log; (p = strstr(p, "[download]")) != NULL; p += 10) {
+        double v;
+        if (sscanf(p + 10, " %lf%%", &v) == 1 && v > 0 && v <= 100) pct = v;
+    }
+    return pct;
+}
+
+static void ext_last_error(const char *log, char *out, size_t cap) {
+    out[0] = 0;
+    const char *mark = NULL;
+    for (const char *p = log; *p; p++)
+        if ((p == log || p[-1] == '\n') && !strncmp(p, "ERROR:", 6)) mark = p;
+    const char *end;
+    const char *start = mark;
+    if (mark) {
+        end = strchr(mark, '\n');
+        if (!end) end = mark + strlen(mark);
+    } else {
+        end = log + strlen(log);
+        while (end > log && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) end--;
+        start = end;
+        while (start > log && start[-1] != '\n') start--;
+    }
+    if (!start || end <= start) return;
+    size_t n = (size_t)(end - start);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, start, n);
+    out[n] = 0;
+}
+
+static void ext_remove_files(const Ext *e) {
+    DIR *d = opendir(e->dir);
+    if (!d) return;
+    size_t n = strlen(e->base);
+    time_t floor = e->started - 2;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, e->base, n) != 0 || ent->d_name[n] != '.') continue;
+        if (strstr(ent->d_name + n, ".greed-")) continue;
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/%s", e->dir, ent->d_name);
+        struct stat sb;
+        if (stat(path, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_mtime >= floor)
+            unlink(path);
+    }
+    closedir(d);
+}
+
+static void ext_stop_locked(Ext *e) {
+    if (e->pid > 0) {
+        kill(-e->pid, SIGTERM);
+        kill(e->pid, SIGTERM);
+        bool reaped = false;
+        for (int i = 0; i < 20; i++) {
+            if (waitpid(e->pid, NULL, WNOHANG) == e->pid) {
+                reaped = true;
+                break;
+            }
+            usleep(5000);
+        }
+        if (!reaped) {
+            kill(-e->pid, SIGKILL);
+            while (waitpid(e->pid, NULL, 0) < 0 && errno == EINTR) {}
+        } else {
+            /* yt-dlp can die while a just-spawned ffmpeg child survives it. */
+            kill(-e->pid, SIGKILL);
+        }
+        e->pid = 0;
+    }
+    if (e->log_fd >= 0) {
+        close(e->log_fd);
+        e->log_fd = -1;
+    }
+}
+
+/* Called with jobs_lock held, once per UI poll. */
+static void ext_tick_locked(void) {
+    time_t now = time(NULL);
+    for (int i = 0; i < EXT_MAX; i++) {
+        Ext *e = &exts[i];
+        if (!e->used || e->pid <= 0) continue;
+        ext_read_log(e);
+        unsigned long long size = ext_size(e->dir, e->base);
+        e->completed = size;
+        /* Live HLS has no total at all; for VOD the log percent gives one. */
+        double pct = ext_percent(e->log);
+        if (pct > 0.5 && pct <= 100 && size > 0) {
+            unsigned long long est = (unsigned long long)((double)size * 100.0 / pct);
+            if (est > size) e->total = est;
+        }
+        time_t dt = now - e->last_sample;
+        if (dt > 0) {
+            e->speed = size > e->last_size ? (size - e->last_size) / (unsigned long long)dt : 0;
+            e->last_size = size;
+            e->last_sample = now;
+        }
+        int st = 0;
+        if (waitpid(e->pid, &st, WNOHANG) != e->pid) continue;
+        e->pid = 0;
+        ext_read_log(e);
+        if (e->log_fd >= 0) {
+            close(e->log_fd);
+            e->log_fd = -1;
+        }
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+            char path[PATH_MAX], ext[16] = {0};
+            if (ext_final_file(e->dir, e->base, path, sizeof path, ext, sizeof ext)) {
+                const char *name = strrchr(path, '/');
+                name = name ? name + 1 : path;
+                struct stat sb;
+                unsigned long long sz =
+                    stat(path, &sb) == 0 ? (unsigned long long)sb.st_size : 0;
+                snprintf(e->name, sizeof e->name, "%s", name);
+                if (ext[0]) snprintf(e->ext, sizeof e->ext, "%s", ext);
+                e->total = e->completed = sz;
+                snprintf(e->status, sizeof e->status, "complete");
+            } else {
+                snprintf(e->status, sizeof e->status, "error");
+                snprintf(e->error, sizeof e->error,
+                         "yt-dlp finished but the file was not found.");
+            }
+        } else {
+            snprintf(e->status, sizeof e->status, "error");
+            ext_last_error(e->log, e->error, sizeof e->error);
+            if (!e->error[0])
+                snprintf(e->error, sizeof e->error, "yt-dlp stopped unexpectedly.");
+        }
+        e->speed = 0;
+    }
+}
+
+static bool ext_spawn(const Resolved *r, const char *page, const char *dir,
+                      const RequestOptions *req, YtdlpQuality quality, char *err,
+                      size_t cap) {
+    char bin[PATH_MAX];
+    const char *found = market_tool_path("yt-dlp", "yt-dlp");
+    if (!found) {
+        snprintf(err, cap, "yt-dlp is not installed.");
+        return false;
+    }
+    /* market_tool_path returns one shared buffer per thread, and the ffmpeg
+     * lookup below reuses it. */
+    snprintf(bin, sizeof bin, "%s", found);
+
+    char selector[96];
+    int height = quality_height(quality);
+    if (height > 0)
+        snprintf(selector, sizeof selector, "bv*[height<=%d]+ba/b[height<=%d]/b", height,
+                 height);
+    else
+        snprintf(selector, sizeof selector, "bv*+ba/b");
+
+    char out_tmpl[PATH_MAX];
+    snprintf(out_tmpl, sizeof out_tmpl, "%s/%s.%%(ext)s", dir, r->base);
+
+    char *args[64];
+    int n = 0;
+    args[n++] = (char *)bin;
+    args[n++] = "--no-playlist";
+    args[n++] = "--no-warnings";
+    args[n++] = "--newline";
+    args[n++] = "--socket-timeout";
+    args[n++] = "15";
+    args[n++] = "-f";
+    args[n++] = selector;
+    args[n++] = "-o";
+    args[n++] = out_tmpl;
+
+    char ffdir[PATH_MAX];
+    const char *bundled_ff = market_tool_path("ffmpeg", "ffmpeg");
+    if (!on_path("ffmpeg") && bundled_ff) {
+        snprintf(ffdir, sizeof ffdir, "%s", bundled_ff);
+        char *slash = strrchr(ffdir, '/');
+        if (slash) slash[1] = 0;
+        args[n++] = "--ffmpeg-location";
+        args[n++] = ffdir;
+    }
+
+    int config_fd = -1;
+    char config_path[64] = {0};
+    if (!request_options_empty(req)) {
+        config_fd = request_options_ytdlp_config(req, config_path, sizeof config_path);
+        if (config_fd < 0) {
+            snprintf(err, cap, "Could not prepare request headers.");
+            goto fail;
+        }
+        args[n++] = "--config-locations";
+        args[n++] = config_path;
+    }
+    args[n++] = "--";
+    args[n++] = (char *)page;
+    args[n] = NULL;
+
+    const char *run = getenv("XDG_RUNTIME_DIR");
+    if (!run || !*run) run = "/tmp";
+    char tmpl[PATH_MAX];
+    snprintf(tmpl, sizeof tmpl, "%s/greed-ytdlp-XXXXXX", run);
+    int log_fd = mkstemp(tmpl);
+    if (log_fd < 0) {
+        snprintf(err, cap, "Could not start yt-dlp.");
+        goto fail;
+    }
+    unlink(tmpl);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        dup2(log_fd, STDOUT_FILENO);
+        dup2(log_fd, STDERR_FILENO);
+        close(log_fd);
+        execv(bin, args);
+        _exit(127);
+    }
+    if (config_fd >= 0) {
+        close(config_fd);
+        config_fd = -1;
+    }
+    if (pid < 0) {
+        close(log_fd);
+        snprintf(err, cap, "Could not start yt-dlp.");
+        return false;
+    }
+
+    Ext e;
+    memset(&e, 0, sizeof e);
+    snprintf(e.dir, sizeof e.dir, "%s", dir);
+    snprintf(e.page, sizeof e.page, "%s", page);
+    snprintf(e.base, sizeof e.base, "%s", r->base);
+    snprintf(e.name, sizeof e.name, "%s.%s", r->base, r->ext[0] ? r->ext : "mp4");
+    snprintf(e.ext, sizeof e.ext, "%s", r->ext[0] ? r->ext : "mp4");
+    snprintf(e.status, sizeof e.status, "active");
+    e.pid = pid;
+    e.log_fd = log_fd;
+    e.started = e.last_sample = time(NULL);
+
+    bool stored = false;
+    pthread_mutex_lock(&jobs_lock);
+    for (int i = 0; i < EXT_MAX; i++)
+        if (!exts[i].used) {
+            e.id = ++job_seq;
+            snprintf(e.gid, sizeof e.gid, "y%08x", e.id);
+            exts[i] = e;
+            exts[i].used = true;
+            stored = true;
+            break;
+        }
+    pthread_mutex_unlock(&jobs_lock);
+    if (!stored) {
+        kill(-pid, SIGTERM);
+        kill(pid, SIGTERM);
+        close(log_fd);
+        snprintf(err, cap, "Too many yt-dlp downloads at once.");
+        return false;
+    }
+    return true;
+
+fail:
+    if (config_fd >= 0) close(config_fd);
+    return false;
+}
+
 static Download *find_gid(Download *items, int n, const char *gid) {
     if (!gid || !gid[0]) return NULL;
     for (int i = 0; i < n; i++)
@@ -795,6 +1175,7 @@ static bool newest_video(const char *audio_path, const char *ext, char *out, siz
 
 void ytdlp_track(Download *items, int n, int port) {
     pthread_mutex_lock(&jobs_lock);
+    ext_tick_locked();
     for (int i = 0; i < JOBS_MAX; i++) {
         Job *j = &jobs[i];
         if (!j->used || !j->merge) continue;
@@ -1017,6 +1398,12 @@ bool ytdlp_busy(void) {
             busy = true;
             break;
         }
+    if (!busy)
+        for (int i = 0; i < EXT_MAX; i++)
+            if (exts[i].used && !strcmp(exts[i].status, "active")) {
+                busy = true;
+                break;
+            }
     pthread_mutex_unlock(&jobs_lock);
     return busy;
 }
@@ -1112,7 +1499,9 @@ static void *worker(void *p) {
         snprintf(tmp_path, sizeof tmp_path, "%s/%s.greed-tmp.%s", arg->dir, r.base, r.ext);
 
         bool ok = false;
-        if (r.merge) {
+        if (r.external) {
+            ok = ext_spawn(&r, line, arg->dir, &arg->req, arg->quality, err, sizeof err);
+        } else if (r.merge) {
             /* The video half lands on the final name so a finished merge
              * survives a restart without any bookkeeping. */
             snprintf(part_video, sizeof part_video, "%s", final_name);
@@ -1167,9 +1556,61 @@ void ytdlp_init(YtdlpJob *j) {
     pthread_mutex_init(&j->lock, NULL);
     pthread_mutex_lock(&jobs_lock);
     memset(jobs, 0, sizeof jobs);
+    memset(exts, 0, sizeof exts);
     job_seq = 0;
     journal_load();
     pthread_mutex_unlock(&jobs_lock);
+}
+
+int ytdlp_ext_count(void) {
+    int count = 0;
+    pthread_mutex_lock(&jobs_lock);
+    for (int i = 0; i < EXT_MAX; i++)
+        if (exts[i].used) count++;
+    pthread_mutex_unlock(&jobs_lock);
+    return count;
+}
+
+int ytdlp_ext_rows(Download *out, int cap) {
+    int n = 0;
+    pthread_mutex_lock(&jobs_lock);
+    for (int i = 0; i < EXT_MAX && n < cap; i++) {
+        Ext *e = &exts[i];
+        if (!e->used) continue;
+        Download *d = &out[n++];
+        memset(d, 0, sizeof *d);
+        snprintf(d->gid, sizeof d->gid, "%s", e->gid);
+        snprintf(d->status, sizeof d->status, "%s", e->status);
+        snprintf(d->name, sizeof d->name, "%s", e->name);
+        snprintf(d->dir, sizeof d->dir, "%s", e->dir);
+        snprintf(d->url, sizeof d->url, "%s", e->page);
+        snprintf(d->error, sizeof d->error, "%s", e->error);
+        d->total = e->total;
+        d->completed = e->completed;
+        d->down_speed = e->speed;
+        d->file_count = 1;
+        d->external = true;
+    }
+    pthread_mutex_unlock(&jobs_lock);
+    return n;
+}
+
+bool ytdlp_ext_cancel(const char *gid) {
+    if (!gid || gid[0] != 'y') return false;
+    bool found = false;
+    pthread_mutex_lock(&jobs_lock);
+    for (int i = 0; i < EXT_MAX; i++) {
+        Ext *e = &exts[i];
+        if (!e->used || strcmp(e->gid, gid)) continue;
+        bool active = !strcmp(e->status, "active");
+        ext_stop_locked(e);
+        if (active) ext_remove_files(e);
+        e->used = false;
+        found = true;
+        break;
+    }
+    pthread_mutex_unlock(&jobs_lock);
+    return found;
 }
 
 bool ytdlp_available(void) { return market_tool_path("yt-dlp", "yt-dlp") != NULL; }

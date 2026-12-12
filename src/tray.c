@@ -23,6 +23,19 @@
 #define TRAY_POLL_SECONDS 2
 #define TRAY_DOCK_TIMEOUT 10
 
+/* The AppImage mount is gone once the GUI exits, so /proc/self/exe would be a
+ * dead path. Run the AppImage again instead, which leaves it mounted while the
+ * tray lives. */
+static void exec_self(const char *arg) {
+    const char *appimage = getenv("APPIMAGE");
+    const char *exe = appimage && appimage[0] && access(appimage, X_OK) == 0
+                          ? appimage
+                          : "/proc/self/exe";
+    if (arg) execl(exe, "greed", arg, (char *)NULL);
+    else execl(exe, "greed", (char *)NULL);
+    _exit(127);
+}
+
 void tray_spawn(void) {
     const char *display = getenv("DISPLAY");
     if (!display || !*display) return;
@@ -36,8 +49,7 @@ void tray_spawn(void) {
         dup2(fd, STDERR_FILENO);
         if (fd > STDERR_FILENO) close(fd);
     }
-    execl("/proc/self/exe", "greed", "tray", (char *)NULL);
-    _exit(127);
+    exec_self("tray");
 }
 
 static bool tray_lock(void) {
@@ -131,8 +143,7 @@ static void open_gui(void) {
         dup2(fd, STDERR_FILENO);
         if (fd > STDERR_FILENO) close(fd);
     }
-    execl("/proc/self/exe", "greed", (char *)NULL);
-    _exit(127);
+    exec_self(NULL);
 }
 
 int tray_run(void) {

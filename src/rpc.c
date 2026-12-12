@@ -153,7 +153,7 @@ bool aria2_available(void) {
         freopen("/dev/null", "w", stdout);
         freopen("/dev/null", "w", stderr);
         if (lib) setenv("LD_LIBRARY_PATH", lib, 1);
-        execl(bin, bin, "--version", (char *)NULL);
+        execlp(bin, bin, "--version", (char *)NULL);
         _exit(127);
     }
     int st = 0;
@@ -219,7 +219,7 @@ bool aria2_spawn(const Config *cfg) {
         }
         if (cfg->proxy[0] && cfg->no_proxy[0]) setenv("no_proxy", cfg->no_proxy, 1);
         else unsetenv("no_proxy");
-        execv(bin, (char *const *)argv);
+        execvp(bin, (char *const *)argv);
         _exit(127);
     }
     int st = 0;

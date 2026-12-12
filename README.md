@@ -164,6 +164,19 @@ cd build
 ctest --output-on-failure
 ```
 
+Install for the current user, which also adds the desktop entry and icon:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake --build build -j
+cmake --install build
+update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+```
+
+`~/.local/bin` must be in `PATH`; then the `greed` CLI (`greed list`, `greed add`, ...) and the
+GUI both use the installed binary. System aria2 is used when the bundled one is absent, so
+install `aria2` if it is not already present.
+
 ## AppImage
 
 Two builds are published:
@@ -357,6 +370,10 @@ built-in copy when the network or the catalog is unavailable.
   dialog, and pick Best, 1080p, 720p, 480p or 360p. Greed prefers a single progressive stream at
   the requested height. When the site only offers separate streams, it downloads the video and
   audio halves with aria2 and merges them with ffmpeg.
+- Links that only offer HLS/DASH playlists, such as Nicovideo live streams, are downloaded by
+  yt-dlp itself: aria2 would save the playlist text. The row shows the bytes downloaded so far
+  and the current speed. Live streams have no total size, so the progress column shows a dash.
+  Removing an active row stops yt-dlp and deletes its partial files.
 - ffmpeg merges those halves. It is a static 6.0 build from the catalog and installs next to
   yt-dlp. Without it, qualities above 360p fall back to the best combined stream and the dialog
   says that ffmpeg is needed.
@@ -457,6 +474,10 @@ accepted range. The Columns menu, header clicks and divider drags write the same
 The download and upload limits are in KB/s; 0 means unlimited. The aria2 session is saved next to
 the configuration file as `aria2.session`. The same directory and format are used by the earlier
 Rust version.
+
+`history.json` holds the first-seen time and a snapshot of each finished download, so completed
+and failed rows are still listed after aria2 or the machine restarts. The file grows up to 2000
+rows and the oldest row is dropped first.
 
 ## Project layout
 

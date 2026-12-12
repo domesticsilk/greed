@@ -23,11 +23,49 @@ int main(void) {
     history_load();
     assert(history_added("t:abc", 3000) == 1000);
     assert(history_added("p:/tmp/a", 3000) == 1500);
+    /* Timestamp-only entries have no row to show after a restart. */
+    Download rows[4];
+    assert(history_finished(NULL, 0, rows, 4) == 0);
+
+    char key[HISTORY_KEY_MAX];
+    Download torrent = {0};
+    snprintf(torrent.info_hash, sizeof torrent.info_hash, "abc");
+    history_key(&torrent, key, sizeof key);
+    assert(!strcmp(key, "t:abc"));
+    history_key(&(Download){.dir = "/tmp", .name = "a.iso"}, key, sizeof key);
+    assert(!strcmp(key, "p:/tmp/a.iso"));
 
     history_forget("t:abc");
     history_flush();
     history_load();
     assert(history_added("t:abc", 4000) == 4000);
+
+    /* A finished snapshot survives the reload and is exposed as a history row. */
+    Download done = {0};
+    snprintf(done.name, sizeof done.name, "a.iso");
+    snprintf(done.dir, sizeof done.dir, "/tmp");
+    snprintf(done.status, sizeof done.status, "complete");
+    done.total = done.completed = 42;
+    done.added = history_added("p:/tmp/a.iso", 5000);
+    history_store("p:/tmp/a.iso", &done);
+    Download active = done;
+    snprintf(active.status, sizeof active.status, "active");
+    history_added("p:/tmp/b.iso", 6000);
+    history_store("p:/tmp/b.iso", &active);
+    history_flush();
+
+    history_load();
+    assert(history_finished(NULL, 0, rows, 4) == 1);
+    assert(rows[0].restored);
+    assert(!strcmp(rows[0].name, "a.iso") && rows[0].added == 5000);
+    Download live = done;
+    assert(history_finished(&live, 1, rows, 4) == 0);
+
+    /* Removing a row drops its snapshot too. */
+    history_forget("p:/tmp/a.iso");
+    history_flush();
+    history_load();
+    assert(history_finished(NULL, 0, rows, 4) == 0);
 
     char path[512];
     snprintf(path, sizeof path, "%s/greed/history.json", dir);

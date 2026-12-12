@@ -22,6 +22,8 @@ typedef struct {
     int file_count;
     long long added;           /* first seen by Greed, unix seconds */
     bool is_torrent;
+    bool restored;             /* finished row loaded from history, not in aria2 */
+    bool external;             /* HLS/DASH download run by yt-dlp, not aria2 */
 } Download;
 
 typedef struct {

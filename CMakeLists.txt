@@ -141,3 +141,5 @@ foreach(check greed-contrast-check greed-links-check greed-proxy-check
 endforeach()
 
 install(TARGETS greed RUNTIME DESTINATION bin)
+install(FILES packaging/greed.desktop DESTINATION share/applications)
+install(FILES packaging/greed.png DESTINATION share/icons/hicolor/128x128/apps)

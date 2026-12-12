@@ -56,4 +56,12 @@ bool ytdlp_audio_gid(const char *gid, char *out, size_t cap);
  * hidden audio half that the caller must remove from aria2 too. */
 bool ytdlp_forget(const char *gid, char *audio_gid, size_t cap);
 
+/* Downloads yt-dlp runs itself because aria2 cannot fetch HLS/DASH manifests.
+ * These rows are not in aria2; append them to the download list after
+ * ytdlp_track, before storing history. */
+int ytdlp_ext_count(void);
+int ytdlp_ext_rows(Download *out, int cap);
+/* Stops a running download and drops its row; ignores aria2 gids. */
+bool ytdlp_ext_cancel(const char *gid);
+
 #endif
